@@ -65,9 +65,10 @@ try:
     from anthropic import Anthropic
     from openai import OpenAI
     from pydub import AudioSegment
+    from spoken_numbers import speak as speak_numbers
 except ImportError as e:
     print(f"⚠️  Missing required library: {e}")
-    print("Please install with: pip install anthropic openai pydub")
+    print("Please install with: pip install -r requirements.txt")
     print("Also ensure ffmpeg is installed for audio processing")
     sys.exit(1)
 
@@ -769,6 +770,27 @@ def parse_script_into_segments(script):
     return segments
 
 
+def speakable_segments(segments):
+    """Rewrite digits as words in each segment, for the TTS path only.
+
+    Why here: the published script, transcripts, citations and show notes keep
+    the digits as written. Only text headed to a voice is verbalized, after
+    parsing so pacing tags are already gone and before sentence chunking so the
+    rounding hedges ("up to", "about") see their full sentence.
+    """
+    out = {}
+    for section, segs in segments.items():
+        out[section] = []
+        for seg in segs:
+            try:
+                text = speak_numbers(seg["text"])
+            except Exception as e:  # never lose an episode to a normalizer bug
+                print(f"  ⚠️  spoken-numbers failed, using raw text: {e}")
+                text = seg["text"]
+            out[section].append({**seg, "text": text})
+    return out
+
+
 # ── Dynamic pacing helpers (silence trim + heuristic gap) ──────────────────
 
 def normalize_segment(audio_segment, target_dbfs):
@@ -1006,7 +1028,7 @@ def generate_audio_from_script(script, output_filename, profile):
         return generate_audio_tts_only(script, output_filename)
 
     try:
-        segments = parse_script_into_segments(script)
+        segments = speakable_segments(parse_script_into_segments(script))
         content_sections = [s for s, _ in SECTION_ORDER[1:] if segments[s]]
         if not segments["welcome"] or not content_sections:
             print("⚠️  Segment parsing failed - falling back to TTS-only mode")
@@ -1134,7 +1156,7 @@ def generate_audio_tts_only(script, output_filename):
     if not get_openai_client():
         return None
     try:
-        segments = parse_script_into_segments(script)
+        segments = speakable_segments(parse_script_into_segments(script))
         all_segments = [s for name, _ in SECTION_ORDER for s in segments[name]]
         if not all_segments:
             return None

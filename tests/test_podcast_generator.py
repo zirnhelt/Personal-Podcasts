@@ -139,6 +139,42 @@ class TestScriptParsing:
         assert segments["deep_dive"] == []
 
 
+class TestSpeakableSegments:
+    NUM_SCRIPT = SCRIPT.replace("ten thousand homes", "$1.579 billion in 2027")
+
+    def test_digits_become_words_for_tts_only(self):
+        segments = pg.parse_script_into_segments(self.NUM_SCRIPT)
+        spoken = pg.speakable_segments(segments)
+        text = spoken["deep_dive"][1]["text"]
+        assert "2027" not in text and "twenty twenty-seven" in text
+        # input untouched; pacing metadata preserved
+        assert "2027" in segments["deep_dive"][1]["text"]
+        assert spoken["deep_dive"][1]["gap_ms"] == 500
+        assert spoken["deep_dive"][1]["speaker"] == "casey"
+
+    def test_digitless_text_unchanged(self):
+        segments = pg.parse_script_into_segments(SCRIPT)
+        assert pg.speakable_segments(segments) == segments
+
+    def test_normalizer_failure_falls_back_to_raw_text(self, monkeypatch):
+        def boom(_):
+            raise RuntimeError("boom")
+        monkeypatch.setattr(pg, "speak_numbers", boom)
+        segments = pg.parse_script_into_segments(self.NUM_SCRIPT)
+        assert pg.speakable_segments(segments) == segments
+
+    def test_disclosure_and_corrections_contact_still_spoken(self):
+        profile = _profile()
+        script = pg.append_spoken_disclosure(SCRIPT, profile)
+        spoken = pg.speakable_segments(pg.parse_script_into_segments(script))
+        text = " ".join(s["text"] for sec in spoken.values() for s in sec)
+        assert "AI-generated" in text
+        assert "twenty out of twenty" in text            # score read as words
+        assert "corrections at example dot test" in text  # contact stays audible
+        # published script is untouched
+        assert "20 out of 20" in script and profile["email"] in script
+
+
 # ── Spoken disclosure (TRACE obligation 4) ──────────────────────────────────
 
 class TestSpokenDisclosure:
