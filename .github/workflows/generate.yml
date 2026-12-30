@@ -97,6 +97,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # Chirp TTS reads a service-account file. No secret leaves the run on the
+      # OpenAI fallback, which OpenAI shuts down on 2027-01-06.
+      - name: Authenticate to Google Cloud (TTS)
+        if: steps.schedule.outputs.due == 'true'
+        env:
+          GOOGLE_TTS_SA_KEY: ${{ secrets.GEMINI_TTS_CLOUD_SA_KEY }}
+        run: |
+          if [ -z "$GOOGLE_TTS_SA_KEY" ]; then
+            echo "::warning::GEMINI_TTS_CLOUD_SA_KEY is empty — Chirp is unavailable, falling back to OpenAI TTS"
+            exit 0
+          fi
+          printf '%s' "$GOOGLE_TTS_SA_KEY" > "${RUNNER_TEMP}/gcp-tts-sa.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=${RUNNER_TEMP}/gcp-tts-sa.json" >> "$GITHUB_ENV"
+
       - name: Generate episode
         if: steps.schedule.outputs.due == 'true'
         env:
@@ -113,6 +127,7 @@ jobs:
           if [ "${{ inputs.force }}" = "true" ]; then FORCE_FLAG="--force"; fi
           # 75 = Anthropic usage limit (lifts on its own): skip the day with a
           # warning. 79 = credit balance empty: stays red, a human has to act.
+          # 77 = no TTS provider can render: stays red, nothing was spent.
           code=0
           python podcast_generator.py --profile "${{ matrix.profile }}" $FORCE_FLAG || code=$?
           if [ "$code" = "75" ]; then

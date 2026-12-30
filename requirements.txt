@@ -3,6 +3,7 @@ openai>=1.0.0
 cohere>=5.0.0
 azure-cognitiveservices-speech>=1.37.0
 requests>=2.25.0
+google-auth>=2.0.0,<3.0.0  # service-account token for Chirp TTS
 feedparser>=6.0.0
 python-dotenv>=0.19.0
 pydub>=0.25.0
