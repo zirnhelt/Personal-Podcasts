@@ -174,6 +174,11 @@ def get_voice_for_host(host_key):
     return load_hosts_config()[host_key]["voice"]
 
 
+def get_chirp_voice_for_host(host_key: str) -> str:
+    """Get Google Chirp 3 HD voice name for a host."""
+    return load_hosts_config()[host_key]["chirp_voice"]
+
+
 def get_azure_voice_for_host(host_key):
     """Get Azure Neural TTS voice name for a host."""
     return load_hosts_config()[host_key]["azure_voice"]
@@ -185,7 +190,7 @@ def get_voice_instructions_for_host(host_key):
 
 
 def get_speed_for_host(host_key):
-    """Get OpenAI TTS speed multiplier for a host (defaults to 1.0)."""
+    """Get TTS speed multiplier (Chirp and OpenAI) for a host (defaults to 1.0)."""
     return load_hosts_config()[host_key].get("speed", 1.0)
 
 

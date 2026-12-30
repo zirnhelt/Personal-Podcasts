@@ -22,7 +22,9 @@ and RSS emission are ports of that show's proven code.
 """
 
 import argparse
+import base64
 import glob
+import io
 import json
 import os
 import re
@@ -35,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from string import Template
 
+import requests
 
 from config_loader import (
     load_podcast_profile,
@@ -42,6 +45,7 @@ from config_loader import (
     load_hosts_config,
     load_prompts_config,
     get_voice_for_host,
+    get_chirp_voice_for_host,
     get_speed_for_host,
     message_text,
     HAIKU_MODEL,
@@ -98,10 +102,20 @@ TARGET_MUSIC_DBFS = -28.0   # Music ducked beneath speech
 # Short fade applied to the end of each speech section before the transition gap.
 SECTION_BOUNDARY_FADE_MS = 40
 
-# Azure TTS feature flag (full switch; OpenAI is the default provider)
+# TTS provider: 'chirp' (Google Chirp 3 HD, the default) or 'openai'. OpenAI
+# retires every speech model on 2027-01-06; until then it is the fallback when
+# Chirp fails the preflight. USE_AZURE_TTS is a full switch that overrides both.
+TTS_PROVIDER = os.getenv("TTS_PROVIDER") or "chirp"
 USE_AZURE_TTS = bool(os.getenv("USE_AZURE_TTS"))
+CHIRP_TTS_URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
 
-# Maximum characters per OpenAI TTS call. Segments above this are pre-split at
+# The name each provider goes by in the TRACE disclosure, credits and feed.
+TTS_LABELS = {"chirp": "Google Chirp TTS", "openai": "OpenAI TTS", "azure": "Azure TTS"}
+
+# Set by preflight_tts when this episode has to render on the fallback.
+_tts_provider_pin: str | None = None
+
+# Maximum characters per TTS call. Segments above this are pre-split at
 # sentence boundaries so no single call carries enough text to risk a hang.
 TTS_SEGMENT_MAX_CHARS = 500
 
@@ -119,6 +133,7 @@ STREAM_ABOVE_MAX_TOKENS = 16000
 # the day is skipped with a warning; an empty credit balance needs a human, so
 # that run goes red.
 EXIT_USAGE_LIMIT = 75      # EX_TEMPFAIL
+EXIT_TTS_UNAVAILABLE = 77   # every TTS provider refuses outright: goes red
 EXIT_CREDITS_EXHAUSTED = 79
 
 # Matched on wording, not status code: OpenAI answers both an ordinary rate
@@ -163,6 +178,101 @@ def preflight_anthropic(client) -> None:
             return
         print(f"🛑 Anthropic: {reason}. Skipping this run: no search, scoring or TTS spend.")
         sys.exit(EXIT_USAGE_LIMIT if reason.startswith("usage limit") else EXIT_CREDITS_EXHAUSTED)
+
+
+def get_active_tts_provider() -> str:
+    """The provider rendering this run: 'chirp' | 'openai' | 'azure'."""
+    if USE_AZURE_TTS:
+        return "azure"
+    return _tts_provider_pin or ("openai" if TTS_PROVIDER == "openai" else "chirp")
+
+
+def _tts_refusal(exc: Exception) -> str | None:
+    """Why exc means this TTS provider will not render today, else None.
+
+    A money wall, or a request refused outright: a retired model (OpenAI's tts-1
+    answers 404 from 2027-01-06), a revoked key, a disabled API. Timeouts and
+    5xx are None: the render may well get through.
+    """
+    if reason := _billing_wall(exc):
+        return reason
+    text = str(exc)
+    if re.search(r"(?:Error code:|HTTP) 40[0134]\b", text) or "credentials" in text or "invalid_grant" in text:
+        return " ".join(text.split())[:200]
+    return None
+
+
+def _probe_chirp() -> Exception | None:
+    """One tiny Chirp synthesis per host voice; the first exception if any failed."""
+    if not chirp_available():
+        return RuntimeError("no Google credentials configured")
+    try:
+        for host in load_hosts_config():
+            voice = get_chirp_voice_for_host(host)
+            api_retry(lambda: _chirp_synthesize("Check.", voice, 1.0), max_retries=2, base_delay=1)
+            _log_api_call("chirp-tts", "chars", len("Check."))
+    except Exception as e:
+        return e
+    return None
+
+
+def _probe_openai_tts() -> Exception | None:
+    """One 1-character OpenAI synthesis; the exception if it failed."""
+    client = get_openai_client()
+    if not client:
+        return RuntimeError("no OpenAI credentials configured")
+    try:
+        voice = get_voice_for_host(next(iter(load_hosts_config())))
+        client.audio.speech.create(model="tts-1", voice=voice, input=".")
+        _log_api_call("openai-tts", "chars", 1)
+    except Exception as e:
+        return e
+    return None
+
+
+def preflight_tts() -> None:
+    """Pick the episode's TTS provider before any paid work.
+
+    The choice is made once, here, because the script speaks a TRACE disclosure
+    naming the voice provider: a later switch would make that sentence false.
+    Exits when Chirp and OpenAI both refuse outright, so no search or script
+    spend goes to an episode that cannot have audio.
+    """
+    global _tts_provider_pin
+    _tts_provider_pin = None
+    if get_active_tts_provider() != "chirp":
+        return
+    if not chirp_available() and not os.getenv("OPENAI_API_KEY"):
+        print("⚠️  No TTS credentials configured — this run will write a script but no audio")
+        return
+    chirp_exc = _probe_chirp()
+    if chirp_exc is None:
+        return
+    print(f"⚠️  Chirp TTS did not answer the preflight: {chirp_exc}")
+    openai_exc = _probe_openai_tts()
+    chirp_refusal = _tts_refusal(chirp_exc)
+    openai_refusal = _tts_refusal(openai_exc) if openai_exc else None
+    if chirp_refusal and openai_refusal:
+        print(f"🛑 No TTS provider can render. Chirp: {chirp_refusal}. OpenAI: {openai_refusal}.")
+        print("   Skipping this run: no search, scoring or script spend.")
+        walled = _billing_wall(chirp_exc) or _billing_wall(openai_exc)
+        sys.exit(EXIT_CREDITS_EXHAUSTED if walled else EXIT_TTS_UNAVAILABLE)
+    if openai_exc is None or chirp_refusal:
+        print("   Rendering this episode with OpenAI TTS instead")
+        _tts_provider_pin = "openai"
+    else:
+        print("   Preflight inconclusive — staying on Chirp")
+
+
+def sync_tts_disclosure(profile: dict) -> None:
+    """Make the profile's TRACE tool list name the TTS provider actually in use.
+
+    The spoken disclosure, credits, feed and index all read trace.ai_tools, and
+    a profile written before a provider change would name the old one.
+    """
+    tools = [t for t in profile["trace"].get("ai_tools", [])
+             if not re.search(r"\bTTS\b", t, re.IGNORECASE)]
+    profile["trace"]["ai_tools"] = tools + [TTS_LABELS[get_active_tts_provider()]]
 
 
 def api_retry(func, max_retries=3, base_delay=2):
@@ -945,13 +1055,77 @@ def _split_at_sentences(text, max_chars=TTS_SEGMENT_MAX_CHARS):
     return result
 
 
-def generate_tts_for_segment(text, speaker, output_file):
-    """Generate TTS audio for a text segment via OpenAI."""
-    client = get_openai_client()
-    if not client:
+def chirp_available() -> bool:
+    """Whether a Google service account is configured. Cheap: no I/O, no token."""
+    return bool(os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))
+
+
+_google_credentials = None
+
+
+def _google_access_token() -> str:
+    """Bearer token from the service account, cached and refreshed.
+
+    google.auth is imported here so the test suite never needs it.
+    """
+    global _google_credentials
+    import google.auth
+    import google.auth.transport.requests
+
+    if _google_credentials is None:
+        try:
+            _google_credentials, _ = google.auth.default(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        except Exception as e:
+            raise RuntimeError(
+                "could not load Google credentials — GOOGLE_APPLICATION_CREDENTIALS must "
+                "point at a service-account key for a project with the Text-to-Speech API"
+            ) from e
+    if not _google_credentials.valid:
+        _google_credentials.refresh(google.auth.transport.requests.Request())
+    return _google_credentials.token
+
+
+def _chirp_synthesize(text: str, voice: str, speed: float) -> bytes:
+    """One Chirp 3 HD take as MP3 bytes. Raises with Google's own error text.
+
+    Asked for as WAV and encoded here: the API's own MP3 is 32 kbps, and MP3 is
+    what the callers of the OpenAI path already read.
+    """
+    resp = requests.post(
+        CHIRP_TTS_URL,
+        headers={"Authorization": f"Bearer {_google_access_token()}"},
+        json={
+            "input": {"text": text},
+            "voice": {"languageCode": "en-US", "name": f"en-US-Chirp3-HD-{voice}"},
+            "audioConfig": {"audioEncoding": "LINEAR16", "speakingRate": speed},
+        },
+        timeout=(10, 60),
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Chirp HTTP {resp.status_code}: {' '.join(resp.text.split())[:400]}")
+    wav = base64.b64decode(resp.json()["audioContent"])
+    mp3 = io.BytesIO()
+    AudioSegment.from_file(io.BytesIO(wav), format="wav").export(mp3, format="mp3", bitrate="192k")
+    return mp3.getvalue()
+
+
+def _tts_configured() -> bool:
+    """Whether the active provider has credentials."""
+    provider = get_active_tts_provider()
+    if provider == "azure":
+        return bool(get_azure_speech_config())
+    return chirp_available() if provider == "chirp" else get_openai_client() is not None
+
+
+def generate_tts_for_segment(text: str, speaker: str, output_file: str) -> None:
+    """Generate TTS audio for a text segment via Chirp, or OpenAI when it is active."""
+    chirp = get_active_tts_provider() == "chirp"
+    client = None if chirp else get_openai_client()
+    if not chirp and not client:
         raise ValueError("OPENAI_API_KEY not found")
 
-    voice = get_voice_for_host(speaker)
+    voice = get_chirp_voice_for_host(speaker) if chirp else get_voice_for_host(speaker)
     speed = get_speed_for_host(speaker)
 
     # Apply shared pronunciation substitutions
@@ -959,16 +1133,20 @@ def generate_tts_for_segment(text, speaker, output_file):
     for word, alias in AZURE_PRONUNCIATION_DICT.items():
         clean = clean.replace(word, alias)
 
-    response = api_retry(lambda: client.audio.speech.create(
-        model="tts-1",
-        voice=voice,
-        input=clean,
-        speed=speed
-    ), max_retries=2, base_delay=1)
-    _log_api_call("openai-tts", "chars", len(clean))
+    if chirp:
+        content = api_retry(lambda: _chirp_synthesize(clean, voice, speed),
+                            max_retries=2, base_delay=1)
+    else:
+        content = api_retry(lambda: client.audio.speech.create(
+            model="tts-1",
+            voice=voice,
+            input=clean,
+            speed=speed
+        ), max_retries=2, base_delay=1).content
+    _log_api_call("chirp-tts" if chirp else "openai-tts", "chars", len(clean))
 
     with open(output_file, "wb") as f:
-        f.write(response.content)
+        f.write(content)
 
     # Duration-ratio checksum: warn if audio is significantly shorter than expected.
     expected_words = len(re.findall(r"\b\w+\b", clean))
@@ -1014,11 +1192,8 @@ def generate_audio_from_script(script, output_filename, profile):
     """Convert script to audio with music beds and per-section transitions."""
     print("📊 Generating audio with music interludes...")
 
-    if USE_AZURE_TTS:
-        if not get_azure_speech_config():
-            print("❌ Azure TTS enabled but AZURE_SPEECH_KEY/AZURE_SPEECH_REGION not set")
-            return None
-    elif not get_openai_client():
+    if not _tts_configured():
+        print(f"❌ No credentials for {TTS_LABELS[get_active_tts_provider()]} — cannot render audio")
         return None
 
     music_files_exist = all([
@@ -1153,7 +1328,8 @@ def generate_audio_from_script(script, output_filename, profile):
 def generate_audio_tts_only(script, output_filename):
     """Fallback: generate audio without music (TTS only)."""
     print("📊 Generating TTS-only audio...")
-    if not get_openai_client():
+    # Azure has no per-turn path here; generate_tts_for_segment uses OpenAI for it.
+    if not (get_openai_client() if USE_AZURE_TTS else _tts_configured()):
         return None
     try:
         segments = speakable_segments(parse_script_into_segments(script))
@@ -1520,6 +1696,7 @@ def _generate_episode(profile_name, force=False, dry_run=False):
     if not force and episode_exists_for_period(profile, today):
         print(f"✅ This {profile['schedule']} period's episode already exists — "
               "refreshing feed only")
+        sync_tts_disclosure(profile)
         generate_show_rss_feed(profile)
         generate_show_index_html(profile)
         return True
@@ -1528,6 +1705,9 @@ def _generate_episode(profile_name, force=False, dry_run=False):
     client = get_anthropic_client()
     if client is not None and not dry_run:
         preflight_anthropic(client)
+    if not dry_run:
+        preflight_tts()
+    sync_tts_disclosure(profile)
 
     # Ingest: profile feeds + keyword search, deduped by URL
     articles = sources.gather_feed_articles(profile)

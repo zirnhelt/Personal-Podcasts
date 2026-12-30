@@ -37,6 +37,9 @@ non-disqualified TRACE assessment (https://tracestandard.org/ns/trace/1.0).
 3. **Feed emission** — the RSS channel embeds `trace.build_trace_xml(...)`.
 4. **Spoken disclosure** — `append_spoken_disclosure` puts
    `trace.spoken_disclosure(...)` in the script so every audio path renders it.
+   `sync_tts_disclosure` puts the TTS provider actually in use into
+   `trace.ai_tools`, so `preflight_tts` picks it once, before the script; never
+   switch providers mid-episode.
 5. **Source integrity** — the script prompts instruct hosts to cite sources,
    hedge when sourcing is thin, and attribute original reporting; a
    `citations_<date>.json` is written per episode and surfaced in show notes.
@@ -83,7 +86,8 @@ python -c "import sources, config_loader; print(len(sources.gather_feed_articles
 5. Depth: `enrich_articles_with_bodies` (deep dives only)
 6. Script: `generate_episode_script` (templates in `config/prompts.json`) →
    `polish_script` (one combined polish+fact-check call) → `append_spoken_disclosure`
-7. Render: OpenAI TTS per segment (or Azure via `USE_AZURE_TTS=1`), pydub assembly
+7. Render: Google Chirp 3 HD per segment (`TTS_PROVIDER=openai` until OpenAI's
+   2027-01-06 shutdown, or Azure via `USE_AZURE_TTS=1`), pydub assembly
    with the shared music beds, chapters JSON
 8. Publish: citations JSON, VTT/HTML transcripts, per-show `feed.xml` with the
    TRACE block, per-show `index.html`

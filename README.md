@@ -6,7 +6,7 @@ the [Cariboo Signals](https://podcast.cariboosignals.ca/) daily pipeline.
 
 Every show is one JSON file. The generator ingests the show's feeds and
 keyword searches, ranks stories for relevance and novelty, writes a two-host
-script with Claude, renders audio with OpenAI (or Azure) TTS, and publishes a
+script with Claude, renders audio with Google Chirp 3 HD TTS, and publishes a
 podcast RSS feed with full source citations — on a daily or weekly schedule
 via GitHub Actions.
 
@@ -91,9 +91,13 @@ guard makes re-runs safe. Generated episodes are committed back to the repo so
 GitHub Pages can serve them.
 
 **Setup:**
-1. Add repository secrets: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and any of
+1. Add repository secrets: `ANTHROPIC_API_KEY`, `GEMINI_TTS_CLOUD_SA_KEY` (the
+   JSON key of a Google service account whose project has the Text-to-Speech
+   API enabled; same name and value as in `curated-podcast-generator`), and any of
    `BRAVE_SEARCH_API_KEY`, `KAGI_API_KEY`, `COHERE_API_KEY`,
-   `AZURE_SPEECH_KEY`/`AZURE_SPEECH_REGION` you use.
+   `AZURE_SPEECH_KEY`/`AZURE_SPEECH_REGION` you use. `OPENAI_API_KEY` is only
+   the voice fallback, and stops working when OpenAI retires its speech models
+   on 2027-01-06. Locally, point `GOOGLE_APPLICATION_CREDENTIALS` at the key file.
 2. Enable GitHub Pages (Settings → Pages → deploy from branch, `/ (root)`).
 3. Set each profile's `base_url` to your Pages URL for that show.
 

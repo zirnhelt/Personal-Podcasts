@@ -35,7 +35,7 @@
     "community": "Global / general audience",
     "ai_generated": true,
     "ai_role": "primary",
-    "ai_tools": ["Claude", "OpenAI TTS"],
+    "ai_tools": ["Claude", "Google Chirp TTS"],
     "track": "B",
     "disqualified": false,
     "scores": {
